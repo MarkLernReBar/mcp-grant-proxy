@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mcp-grant-proxy"
+version = "0.1.0"
+description = "A stdio MCP proxy that brokers single-use, short-lived HMAC grants, with context budgets and secret-redacted run capsules."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Mark Lerner" }]
+keywords = ["mcp", "model-context-protocol", "proxy", "hmac", "multi-tenant", "agents"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Security",
+  "Topic :: Software Development :: Libraries",
+]
+# Deliberately empty: the runtime is pure standard library so the proxy runs
+# from a bare interpreter with no install step at all.
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+mcp-grant-proxy = "mcp_grant_proxy.cli:main_grant_proxy"
+mcp-multi-tenant-proxy = "mcp_grant_proxy.cli:main_multi_tenant_proxy"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
