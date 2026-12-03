@@ -293,6 +293,20 @@ def grant_fingerprint(encoded: str) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:32]
 
 
+def _mapping_secret_lookup(mapping: Mapping[str, str]) -> Callable[[str], str | None]:
+    """Adapt a ``Mapping`` to the ``tenant -> secret`` callable shape.
+
+    A named helper rather than ``mapping.get``, because ``Mapping.get`` is an
+    overloaded function and assigning it to a plain ``Callable`` attribute is
+    not type-checkable (mypy reads back the overload set, not one signature).
+    """
+
+    def lookup(tenant: str) -> str | None:
+        return mapping.get(tenant)
+
+    return lookup
+
+
 class NonceStore(Protocol):
     """Single-use registry. ``consume`` must be atomic under concurrency."""
 
@@ -372,10 +386,9 @@ class GrantVerifier:
         authorized_tools: frozenset[str] | set[str] | None = None,
         contract_digests: Mapping[str, str] | None = None,
     ) -> None:
-        if isinstance(secrets, Mapping):
-            self._secret_for = secrets.get
-        else:
-            self._secret_for = secrets
+        self._secret_for: Callable[[str], str | None] = (
+            _mapping_secret_lookup(secrets) if isinstance(secrets, Mapping) else secrets
+        )
         self._nonce_store = nonce_store
         self._clock = clock
         self._max_lifetime = max_lifetime_seconds

@@ -8,11 +8,13 @@ did.
 Pure Python standard library. No runtime dependencies, no SDK pin.
 
 ```console
-$ pip install -e .            # optional: gives you the console scripts below
+$ pip install "git+https://github.com/MarkLernReBar/mcp-grant-proxy.git"
 $ mcp-grant-proxy             # one tenant, fixed at startup
 $ mcp-multi-tenant-proxy      # every tenant, namespaced by name
 
-# or straight from a checkout, with no install step at all:
+# or from a checkout, with dev tooling and no runtime dependencies:
+$ git clone https://github.com/MarkLernReBar/mcp-grant-proxy.git
+$ cd mcp-grant-proxy && pip install -e ".[dev]"
 $ PYTHONPATH=src python3 -m mcp_grant_proxy.cli        # single
 $ PYTHONPATH=src python3 -m mcp_grant_proxy.cli multi  # multi-tenant
 ```
@@ -28,12 +30,14 @@ becomes a credential-exfiltration path. Give it nothing and it cannot work.
 
 A proxy inverts the trust relationship:
 
-```
-        ┌────────────┐   stdio JSON-RPC    ┌───────────────┐   HTTPS + grant   ┌──────────────┐
-        │ MCP client │ ◄─────────────────► │ grant proxy   │ ────────────────► │ MCP server   │
-        │ (agent)    │                     │ (holds secret)│                   │ (verifies)   │
-        └────────────┘                     └───────────────┘                   └──────────────┘
-           sees: tools + results             sees: secret, grants               sees: one grant
+```mermaid
+flowchart LR
+    A["MCP client<br/>(agent)<br/>sees: tool catalog + results"]
+    P["grant proxy<br/>(holds the tenant secret)<br/>sees: secret, minted grants"]
+    S["upstream MCP server<br/>(verifies)<br/>sees: one grant"]
+
+    A <-->|"stdio JSON-RPC"| P
+    P -->|"HTTPS + single-use grant"| S
 ```
 
 The client's blast radius becomes *the tools this proxy exposes, for this
@@ -49,6 +53,27 @@ in agent systems:
   even though both are on the same connection.
 * **Short lived.** Ninety seconds by default, hard ceiling 300. A leaked grant
   is a nuisance, not a session.
+
+One call, end to end:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Agent (untrusted)
+    participant P as Grant proxy (holds secret)
+    participant S as Upstream MCP server
+
+    A->>P: tools/call "search"
+    Note over P: Rails first — allow-list, call cap,<br/>wall-clock cap, size cap.<br/>A refused call costs zero upstream bytes.
+    P->>P: mint grant — tenant, tool, run_id,<br/>fresh nonce, at most 300 s
+    P->>S: tools/call + Authorization: grant
+    S->>S: structure, then signature, then window,<br/>then tool binding, then contract digest,<br/>then privileges
+    S->>S: consume nonce last, atomically
+    S-->>P: result
+    P->>P: redacted capsule + metadata-only audit row
+    P-->>A: result, verbatim
+    Note over P,S: A captured grant presented twice to the verifier is refused as replayed_nonce. A corrupted-signature replay<br/>is refused as bad_signature, and the legitimate nonce is never burned.
+```
 
 ---
 
@@ -192,12 +217,13 @@ different, and much more damaging, claim than "the budget ran out".
 You need Python 3.11+ and nothing else.
 
 ```bash
-git clone <this-repo> mcp-grant-proxy
+git clone https://github.com/MarkLernReBar/mcp-grant-proxy.git
 cd mcp-grant-proxy
 
-# Optional: install the two console scripts. Without this, run the module with
-# PYTHONPATH=src (every command below shows that form).
-python3 -m pip install -e .
+# Optional: install the two console scripts plus dev tooling (pytest, mypy,
+# ruff). Without it, run the module with PYTHONPATH=src (every command below
+# shows that form), because the runtime has no dependencies at all.
+python3 -m pip install -e ".[dev]"
 
 # 1. An owner-only secret file. The proxy refuses anything group- or
 #    world-readable, so this is a hard requirement, not a suggestion.
@@ -210,8 +236,10 @@ chmod 600 ~/.config/mcp-proxy/tenants/acme.secret
 #    subprocess, a proxied call, a refused replay, and a redacted capsule.
 PYTHONPATH=src python3 examples/demo.py
 
-# 3. The test suite (pytest is the only dev dependency).
+# 3. The test suite, plus the type and lint gates CI runs.
 PYTHONPATH=src python3 -m pytest -q
+ruff check src tests examples
+mypy src --ignore-missing-imports
 ```
 
 ### Wiring it into a client
@@ -337,7 +365,9 @@ silent duplication.
 
 The full protocol and threat model — including the nonce ordering rule and the
 redaction rules — is in
-[`docs/security-and-protocol.md`](docs/security-and-protocol.md).
+[`docs/security-and-protocol.md`](docs/security-and-protocol.md). Disclosure
+scope and the enforcement invariants are summarized in
+[`SECURITY.md`](SECURITY.md).
 
 ---
 
@@ -345,6 +375,7 @@ redaction rules — is in
 
 ```
 src/mcp_grant_proxy/
+  py.typed      PEP 561 marker: downstream mypy checks this package, not skips it
   grants.py     mint, parse, verify single-use HMAC grants (no I/O, injected clock)
   proxy.py      stdio MCP proxies, rails, JSONL audit log
   capsules.py   redacted run capsules, file + callback sinks
@@ -355,17 +386,21 @@ examples/
   mock_mcp_server.py a local MCP server that verifies grants
 tests/          127 tests: format parity, replay, 0600 enforcement, routing,
                 redaction, budgets, and a real HTTP + stdio integration test
+.github/workflows/ci.yml   ruff + mypy + pytest + demo + wheel, Python 3.11–3.14
+CHANGELOG.md    release history
+SECURITY.md     threat model, nonce ordering invariant, 0600 rule, redaction scope
 ```
 
 ```bash
 ruff check src tests examples
+mypy src --ignore-missing-imports
 PYTHONPATH=src python3 -m pytest -v
 PYTHONPATH=src python3 examples/demo.py
 ```
 
-Packaging is checked too: `python3 -m pip wheel . --no-deps` builds a wheel, and
-installing it gives working `mcp-grant-proxy` and `mcp-multi-tenant-proxy`
-console scripts.
+Packaging is checked too: `python3 -m pip wheel . --no-deps` builds a wheel that
+carries the `py.typed` marker, and installing it gives working
+`mcp-grant-proxy` and `mcp-multi-tenant-proxy` console scripts.
 
 ## License
 

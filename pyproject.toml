@@ -18,6 +18,7 @@ classifiers = [
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
   "Topic :: Security",
   "Topic :: Software Development :: Libraries",
 ]
@@ -26,7 +27,10 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+# mypy and ruff are pinned here because CI installs `.[dev]` and then runs
+# exactly these two tools; a dev extra that omits them makes CI depend on
+# whatever the runner image happens to ship.
+dev = ["pytest>=8", "mypy>=1.10", "ruff>=0.6"]
 
 [project.scripts]
 mcp-grant-proxy = "mcp_grant_proxy.cli:main_grant_proxy"
@@ -34,6 +38,11 @@ mcp-multi-tenant-proxy = "mcp_grant_proxy.cli:main_multi_tenant_proxy"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+# PEP 561 marker: without it a downstream mypy run treats this package as
+# untyped and silently skips it (`--ignore-missing-imports` does not warn).
+mcp_grant_proxy = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
