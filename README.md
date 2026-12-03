@@ -21,6 +21,13 @@ $ PYTHONPATH=src python3 -m mcp_grant_proxy.cli multi  # multi-tenant
 
 ---
 
+
+## Demo Video
+
+[![Watch mcp-grant-proxy demo](assets/demo-poster.png)](assets/demo.mp4)
+
+*[Watch the 18-second demo video (MP4)](assets/demo.mp4)*
+
 ## The problem
 
 An MCP client is a process you do not fully control: it loads tools, it reads
