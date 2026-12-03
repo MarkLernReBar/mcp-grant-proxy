@@ -5,12 +5,16 @@ signs a **fresh, single-use, tool-bound, short-lived HMAC grant for every
 upstream request**, and records a redacted capsule of what each call actually
 did.
 
-Pure Python standard library. No runtime dependencies, no install step, no
-SDK pin.
+Pure Python standard library. No runtime dependencies, no SDK pin.
 
 ```console
-$ python3 -m mcp_grant_proxy.cli        # one tenant, fixed at startup
-$ python3 -m mcp_grant_proxy.cli multi  # every tenant, namespaced by name
+$ pip install -e .            # optional: gives you the console scripts below
+$ mcp-grant-proxy             # one tenant, fixed at startup
+$ mcp-multi-tenant-proxy      # every tenant, namespaced by name
+
+# or straight from a checkout, with no install step at all:
+$ PYTHONPATH=src python3 -m mcp_grant_proxy.cli        # single
+$ PYTHONPATH=src python3 -m mcp_grant_proxy.cli multi  # multi-tenant
 ```
 
 ---
@@ -191,6 +195,10 @@ You need Python 3.11+ and nothing else.
 git clone <this-repo> mcp-grant-proxy
 cd mcp-grant-proxy
 
+# Optional: install the two console scripts. Without this, run the module with
+# PYTHONPATH=src (every command below shows that form).
+python3 -m pip install -e .
+
 # 1. An owner-only secret file. The proxy refuses anything group- or
 #    world-readable, so this is a hard requirement, not a suggestion.
 mkdir -p ~/.config/mcp-proxy/tenants && chmod 700 ~/.config/mcp-proxy/tenants
@@ -354,6 +362,10 @@ ruff check src tests examples
 PYTHONPATH=src python3 -m pytest -v
 PYTHONPATH=src python3 examples/demo.py
 ```
+
+Packaging is checked too: `python3 -m pip wheel . --no-deps` builds a wheel, and
+installing it gives working `mcp-grant-proxy` and `mcp-multi-tenant-proxy`
+console scripts.
 
 ## License
 

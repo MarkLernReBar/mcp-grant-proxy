@@ -15,7 +15,6 @@ keywords = ["mcp", "model-context-protocol", "proxy", "hmac", "multi-tenant", "a
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
-  "License :: OSI Approved :: MIT License",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
