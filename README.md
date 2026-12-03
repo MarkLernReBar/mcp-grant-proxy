@@ -26,7 +26,7 @@ $ PYTHONPATH=src python3 -m mcp_grant_proxy.cli multi  # multi-tenant
 
 [![Watch mcp-grant-proxy demo](assets/demo-poster.png)](assets/demo.mp4)
 
-*[Watch the 18-second demo video (MP4)](assets/demo.mp4)*
+*[Watch the 22-second walkthrough video (MP4)](assets/demo.mp4)*
 
 ## The problem
 
