@@ -6,6 +6,7 @@ import json
 import stat
 from pathlib import Path
 
+import pytest
 from support import SECRET
 
 from mcp_grant_proxy import capsules
@@ -195,6 +196,28 @@ def test_json_file_sink_writes_a_private_file_at_a_deterministic_path(tmp_path: 
     stored = json.loads(path.read_text(encoding="utf-8"))
     assert stored["tenant"] == "acme"
     assert stored["tool"] == "search"
+
+
+def test_json_file_sink_refuses_a_key_that_escapes_its_root(tmp_path: Path) -> None:
+    sink = capsules.JsonFileSink(tmp_path / "store")
+    capsule = _capsule()
+    for bad_key in ("../escape.json", "/etc/passwd"):
+        # A caller-supplied key is refused, and emit_to contains the refusal.
+        assert capsule.emit_to(_FixedKeySink(bad_key)) is False
+        with pytest.raises(ValueError):
+            sink.write(bad_key, b"{}")
+    assert not (tmp_path / "escape.json").exists()
+
+
+class _FixedKeySink(capsules.JsonFileSink):
+    """A sink that returns a caller-chosen key, to prove the guard fires."""
+
+    def __init__(self, key: str) -> None:
+        super().__init__("/tmp/unused-capsule-root")
+        self._fixed_key = key
+
+    def write(self, key: str, body: bytes) -> None:
+        super().write(self._fixed_key, body)
 
 
 def test_callback_sink_receives_key_and_body() -> None:

@@ -353,7 +353,7 @@ src/mcp_grant_proxy/
 examples/
   demo.py           end-to-end proof: real HTTP server, real stdio subprocess
   mock_mcp_server.py a local MCP server that verifies grants
-tests/          126 tests: format parity, replay, 0600 enforcement, routing,
+tests/          127 tests: format parity, replay, 0600 enforcement, routing,
                 redaction, budgets, and a real HTTP + stdio integration test
 ```
 

@@ -219,6 +219,11 @@ class JsonFileSink:
         self.prefix = prefix
 
     def write(self, key: str, body: bytes) -> None:
+        if key.startswith(("/", "~")) or ".." in Path(key).parts:
+            # The proxy builds keys from sanitised segments, so this only fires
+            # for a caller that passed its own key. Refusing is cheaper than
+            # reasoning about who might.
+            raise ValueError("capsule key must be a relative path without '..'")
         target = self.root / key
         target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         # os.open with an explicit mode, not write_bytes(): the file must be
