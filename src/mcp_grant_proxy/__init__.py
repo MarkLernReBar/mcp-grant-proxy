@@ -10,6 +10,9 @@ The four modules are deliberately independent:
   a local file sink and a pluggable callback sink.
 * :mod:`mcp_grant_proxy.budgets` — per-page and per-turn byte budgets that
   truncate structurally instead of cutting JSON or URLs.
+* :mod:`mcp_grant_proxy.budget_ledger` — atomic multi-dimensional pre-flight
+  cost/call/quantity reservation, settlement reconciliation, kill-switch,
+  circuit-breaker, and timezone-aware daily rollover.
 
 Runtime dependencies: none. Everything here uses the Python standard library,
 so the proxy starts from a bare interpreter with no install step.

@@ -42,7 +42,7 @@ for extra in (str(SRC), str(EXAMPLES)):
 
 from mock_mcp_server import MockMcpServer  # noqa: E402
 
-from mcp_grant_proxy import grants  # noqa: E402
+from mcp_grant_proxy import budget_ledger, grants  # noqa: E402
 from mcp_grant_proxy.proxy import GRANT_HEADER  # noqa: E402
 
 TENANT = "acme"
@@ -303,8 +303,47 @@ def main() -> int:
             "arguments are NOT in the audit log",
         )
 
+        print("9. proving multi-dimensional pre-flight budget ledger and settlement reconciliation")
+        from datetime import UTC, datetime
+
+        t_budget = datetime(2026, 7, 10, 15, 0, tzinfo=UTC)
+        policy = budget_ledger.TenantBudgetPolicy.from_mapping(
+            {
+                "daily_usd_micros_limit": 25_000,
+                "daily_provider_call_limit": 5,
+                "daily_quantity_limit": 10,
+                "timezone_name": "America/New_York",
+                "tool_quotes": {
+                    "search": {"usd_micros": 20_000, "provider_calls": 1, "quantity": 3}
+                },
+            }
+        )
+        ledger = budget_ledger.SQLiteBudgetLedger(workdir / "budget.sqlite3", {TENANT: policy})
+        op = ledger.reserve(
+            tenant_id=TENANT,
+            run_id="demo-run",
+            tool="search",
+            idempotency_key="demo-op-1",
+            at=t_budget,
+        )
+        ledger.mark_attempted(op.operation_id, at=t_budget)
+        settled = ledger.settle(
+            op.operation_id,
+            actual_usd_micros=6_000,
+            actual_provider_calls=1,
+            actual_quantity=1,
+            at=t_budget,
+        )
+        snap = ledger.daily_snapshot(TENANT, at=t_budget)
+        ledger.close()
+        check(settled.charged_usd_micros == 6_000, "settlement refunded unused worst-case delta")
+        check(
+            snap.reserved_usd_micros == 0 and snap.settled_usd_micros == 6_000,
+            "daily SQLite ledger reconciled reserved -> settled atomically",
+        )
+
     print()
-    print("DEMO PASSED: grants, proxy, allow-list, replay refusal, capsules, audit log")
+    print("DEMO PASSED: grants, proxy, allow-list, replay refusal, capsules, audit log, budget")
     print(f"artifacts kept in {workdir}")
     return 0
 

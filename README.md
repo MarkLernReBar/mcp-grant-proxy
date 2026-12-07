@@ -2,11 +2,11 @@
 
 **Keep zero raw API keys inside your AI agent process so prompt injection, crash dumps, and debug logs cannot exfiltrate credentials.**
 
-`mcp-grant-proxy` is a stdio MCP proxy on Python 3.11+ with zero runtime dependencies. It holds owner-only `0600` tenant secrets outside the agent, mints a fresh single-use HMAC-SHA256 grant per upstream call, enforces context byte budgets, and records redacted `0600` run capsules.
+`mcp-grant-proxy` is a stdio MCP proxy on Python 3.11+ with zero runtime dependencies. It holds owner-only `0600` tenant secrets outside the agent, mints a fresh single-use HMAC-SHA256 grant per upstream call, enforces context byte budgets and atomic multi-dimensional pre-flight cost/call/quantity ledgers, and records redacted `0600` run capsules.
 
 [![CI](https://github.com/MarkLernReBar/mcp-grant-proxy/actions/workflows/ci.yml/badge.svg)](https://github.com/MarkLernReBar/mcp-grant-proxy/actions/workflows/ci.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
-![Tests: 127 passed](https://img.shields.io/badge/tests-127%20passed-brightgreen)
+![Tests: 133 passed](https://img.shields.io/badge/tests-133%20passed-brightgreen)
 ![Dependencies: stdlib only](https://img.shields.io/badge/deps-stdlib%20only-brightgreen)
 [![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
 
@@ -23,6 +23,7 @@
 | Unauthenticated nonce-burn DoS | Check or record nonces before verifying the signature, letting an attacker replay a captured payload with a bad signature to invalidate a live grant. | `GrantVerifier.verify` validates structure, canonical base64 round-trip, tenant secret, bearer, HMAC-SHA256 signature, time window, tool binding, and contract digest before calling `NonceStore.consume` last and atomically. |
 | Cross-tenant tool confusion | Pass `tenant_id` as a model argument or infer the account from chat context. | Single-tenant mode (`mcp-grant-proxy`) removes the tenant parameter completely. Multi-tenant mode (`mcp-multi-tenant-proxy`) requires an explicit `acme__tool` prefix on every call and refuses bare names (`proxy_tenant_not_named`) before hitting the network. |
 | Secret leakage in logs and truncated JSON | Write raw headers to debug logs and byte-slice large tool responses, leaking credentials and producing broken JSON. | `RunCapsule` redacts secret keys and credential patterns (`Bearer`, `sk-`, `AKIA`, `xoxb-`) to `[REDACTED]` on serialization into `0600` files inside `0700` dirs while keeping `input_tokens`. `apply_page_text_budget` and `TurnBudget` cap text and turn bytes structurally without cutting URLs. |
+| Runaway upstream spend or post-call accounting drift | Check soft spend counters after HTTP calls finish, allowing parallel bursts to overshoot daily caps and never releasing unused reservations. | `BudgetLedger` and `SQLiteBudgetLedger` reserve worst-case `(usd_micros, provider_calls, quantity)` atomically under `BEGIN IMMEDIATE` before network I/O, enforce kill-switches, circuit-breakers, and IANA timezone daily rollover, and reconcile unused deltas on settlement. |
 
 ## Verify in 30 seconds
 
@@ -77,8 +78,11 @@ Captured output from `PYTHONPATH=src python3 examples/demo.py`:
   ok    the audit log has call and denial rows
   ok    the tenant secret is NOT in the audit log
   ok    arguments are NOT in the audit log
+9. proving multi-dimensional pre-flight budget ledger and settlement reconciliation
+  ok    settlement refunded unused worst-case delta
+  ok    daily SQLite ledger reconciled reserved -> settled atomically
 
-DEMO PASSED: grants, proxy, allow-list, replay refusal, capsules, audit log
+DEMO PASSED: grants, proxy, allow-list, replay refusal, capsules, audit log, budget
 ```
 
 Or install the two console scripts directly:
@@ -163,6 +167,15 @@ When `MCP_PROXY_CAPSULE_DIR` is set, the proxy writes one `run-capsule-v1` JSON 
 - **Private, non-blocking sinks.** `JsonFileSink` creates `0600` files inside `0700` directories, and `CallbackSink(fn)` ships capsules to custom stores. A sink failure logs and returns `False` instead of failing the tool call.
 - **Per-page body cap.** `apply_page_text_budget` trims only body-text keys (`markdown`, `content`, `text`, `html`, `rawHtml`) and appends `…[content omitted for model budget, <N> chars]`. JSON remains valid and URLs, titles, and IDs stay intact.
 - **Per-turn cumulative cap.** `TurnBudget` tracks UTF-8 bytes across every tool result in one model turn. Overflowing results cut on a UTF-8 boundary with `…[turn tool-result budget reached]`, and an exhausted budget returns `{"notice":"tool_result_omitted_turn_budget_exhausted"}` rather than an empty string.
+
+### Atomic multi-dimensional budget ledger
+
+`budget_ledger.py` enforces hard daily caps across three independent dimensions (`usd_micros`, `provider_calls`, `quantity`) before any paid upstream call leaves the host. Both `InMemoryBudgetLedger` and `SQLiteBudgetLedger` (`BEGIN IMMEDIATE` transactions) share the same contract:
+
+- **Pre-flight worst-case reservation.** `reserve()` checks `kill_switch`, `circuit_breaker_open`, and per-tenant daily ceilings for `reserved + settled + quote` across all three dimensions before returning a `BudgetReservation`.
+- **Idempotency with payload pinning.** Repeating an `idempotency_key` with matching quote and target returns the existing reservation without double-charging. Reusing a key with different parameters raises `IdempotencyConflictError`.
+- **Conservative settlement and unattempted release.** `mark_attempted()` records that outbound I/O started, after which `release_unattempted()` refuses to free the reservation. `settle()` moves reserved counters to settled actual usage and refunds any unused worst-case delta (clamping over-quote actuals cleanly).
+- **Timezone-aware daily rollover.** `resolve_budget_date()` computes each tenant's budget day in its configured IANA timezone (`ZoneInfo`) so midnight resets follow local billing windows instead of UTC.
 
 ### Client wiring and configuration
 
@@ -260,13 +273,14 @@ src/mcp_grant_proxy/
   py.typed      PEP 561 typed marker
   grants.py     mint, parse, and verify single-use HMAC-SHA256 grants (no I/O, injected clock)
   proxy.py      single- and multi-tenant stdio MCP proxies, rails, JSONL audit log
-  capsules.py   redacted 0600 run capsules, file and callback sinks
-  budgets.py    per-page text and per-turn UTF-8 byte budgets
-  cli.py        mcp-grant-proxy and mcp-multi-tenant-proxy entry points
+  capsules.py      redacted 0600 run capsules, file and callback sinks
+  budgets.py       per-page text and per-turn UTF-8 byte budgets
+  budget_ledger.py atomic 3D pre-flight cost/call/quantity ledger (memory + SQLite)
+  cli.py           mcp-grant-proxy and mcp-multi-tenant-proxy entry points
 examples/
   demo.py           end-to-end proof (local HTTP server + real stdio subprocess)
   mock_mcp_server.py local MCP server verifying bearer + grants
-tests/          127 tests covering grants, replay, 0600 checks, routing, redaction, and budgets
+tests/          133 tests covering grants, replay, 0600 checks, routing, redaction, budgets, and ledger
 .github/workflows/ci.yml   ruff, mypy, pytest, demo, and wheel build on Python 3.11-3.14
 CHANGELOG.md    release history
 SECURITY.md     threat model, nonce ordering invariant, 0600 rule, redaction scope

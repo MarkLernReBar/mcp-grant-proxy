@@ -55,3 +55,10 @@ target-version = "py311"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.mypy]
+python_version = "3.11"
+warn_redundant_casts = true
+check_untyped_defs = true
+ignore_missing_imports = true
+files = ["src"]
