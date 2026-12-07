@@ -1,67 +1,109 @@
 # mcp-grant-proxy
 
-A small stdio MCP proxy that holds a tenant's secret so your agent never does,
-signs a **fresh, single-use, tool-bound, short-lived HMAC grant for every
-upstream request**, and records a redacted capsule of what each call actually
-did.
+**Keep zero raw API keys inside your AI agent process so prompt injection, crash dumps, and debug logs cannot exfiltrate credentials.**
 
-Pure Python standard library. No runtime dependencies, no SDK pin.
+`mcp-grant-proxy` is a stdio MCP proxy on Python 3.11+ with zero runtime dependencies. It holds owner-only `0600` tenant secrets outside the agent, mints a fresh single-use HMAC-SHA256 grant per upstream call, enforces context byte budgets, and records redacted `0600` run capsules.
 
-```console
-$ pip install "git+https://github.com/MarkLernReBar/mcp-grant-proxy.git"
-$ mcp-grant-proxy             # one tenant, fixed at startup
-$ mcp-multi-tenant-proxy      # every tenant, namespaced by name
+[![CI](https://github.com/MarkLernReBar/mcp-grant-proxy/actions/workflows/ci.yml/badge.svg)](https://github.com/MarkLernReBar/mcp-grant-proxy/actions/workflows/ci.yml)
+![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
+![Tests: 127 passed](https://img.shields.io/badge/tests-127%20passed-brightgreen)
+![Dependencies: stdlib only](https://img.shields.io/badge/deps-stdlib%20only-brightgreen)
+[![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
 
-# or from a checkout, with dev tooling and no runtime dependencies:
-$ git clone https://github.com/MarkLernReBar/mcp-grant-proxy.git
-$ cd mcp-grant-proxy && pip install -e ".[dev]"
-$ PYTHONPATH=src python3 -m mcp_grant_proxy.cli        # single
-$ PYTHONPATH=src python3 -m mcp_grant_proxy.cli multi  # multi-tenant
+![mcp-grant-proxy demo](assets/demo.gif)
+
+[Watch full-resolution MP4](assets/demo.mp4)
+
+## Why standard approaches break
+
+| Failure mode | What naive setups do | What mcp-grant-proxy guarantees mechanically |
+| --- | --- | --- |
+| Prompt injection exfiltrates API keys | Put static bearer tokens into MCP client JSON or agent environment variables where any tool output or crash dump can leak them. | Holds tenant secrets in `0600` files outside the agent process and refuses group- or world-readable modes at startup. The agent never sees the secret or any minted grant. |
+| Captured grant replay or cross-tool escalation | Reuse one long-lived token across every tool and session so a leaked token can invoke privileged tools hours later. | Mints a single-use HMAC-SHA256 grant per upstream call bound to `(tenant, tool, run_id, contract_digest)`. Lifetime defaults to 120s and supports tighter windows such as 60s, with a 300s hard ceiling enforced by `GrantVerifier`. |
+| Unauthenticated nonce-burn DoS | Check or record nonces before verifying the signature, letting an attacker replay a captured payload with a bad signature to invalidate a live grant. | `GrantVerifier.verify` validates structure, canonical base64 round-trip, tenant secret, bearer, HMAC-SHA256 signature, time window, tool binding, and contract digest before calling `NonceStore.consume` last and atomically. |
+| Cross-tenant tool confusion | Pass `tenant_id` as a model argument or infer the account from chat context. | Single-tenant mode (`mcp-grant-proxy`) removes the tenant parameter completely. Multi-tenant mode (`mcp-multi-tenant-proxy`) requires an explicit `acme__tool` prefix on every call and refuses bare names (`proxy_tenant_not_named`) before hitting the network. |
+| Secret leakage in logs and truncated JSON | Write raw headers to debug logs and byte-slice large tool responses, leaking credentials and producing broken JSON. | `RunCapsule` redacts secret keys and credential patterns (`Bearer`, `sk-`, `AKIA`, `xoxb-`) to `[REDACTED]` on serialization into `0600` files inside `0700` dirs while keeping `input_tokens`. `apply_page_text_budget` and `TurnBudget` cap text and turn bytes structurally without cutting URLs. |
+
+## Verify in 30 seconds
+
+Run the offline demo and full verification suite with Python 3.11+ and zero API keys:
+
+```bash
+git clone https://github.com/MarkLernReBar/mcp-grant-proxy.git
+cd mcp-grant-proxy
+python3 -m pip install -e ".[dev]"
+
+# End-to-end proof: real local HTTP MCP server, stdio subprocess,
+# allow-list refusal at zero upstream requests, replay rejection, and 0600 capsule
+PYTHONPATH=src python3 examples/demo.py
+
+# Full test, lint, and type-check gates
+PYTHONPATH=src python3 -m pytest -q
+ruff check src tests examples
+mypy src --ignore-missing-imports
 ```
 
----
+Captured output from `PYTHONPATH=src python3 examples/demo.py`:
 
+```text
+1. starting a real local MCP server that verifies grants
+   upstream: http://127.0.0.1:51182/mcp
+2. launching mcp-grant-proxy as a stdio subprocess
+  ok    initialize identifies the proxy
+  ok    initialize names the one tenant this proxy serves
+3. reading the proxied catalog
+  ok    catalog is the allow-list
+  ok    a tool the upstream has but the proxy does not allow is hidden
+  ok    startup verification really hit the network
+4. running a proxied tool call
+  ok    the upstream result arrives verbatim
+  ok    structured content survives the proxy
+  ok    the upstream saw exactly one search call
+5. proving the allow-list refuses before any upstream request
+  ok    a disallowed tool is refused
+  ok    the refusal is typed
+  ok    the refusal cost zero upstream requests
+  ok    the proxy exited cleanly when stdin closed
+6. proving single-use grants: the same grant presented twice
+  ok    the first presentation is accepted
+  ok    the replay is refused
+  ok    the replay is refused as replayed_nonce
+  ok    the server counted exactly one replay
+7. inspecting the redacted RunCapsule
+  ok    the tenant secret is NOT in the capsule
+  ok    no grant header is in the capsule
+  ok    the capsule file is owner-only
+8. checking the audit log is metadata only
+  ok    the audit log has call and denial rows
+  ok    the tenant secret is NOT in the audit log
+  ok    arguments are NOT in the audit log
 
-## Demo Video
+DEMO PASSED: grants, proxy, allow-list, replay refusal, capsules, audit log
+```
 
-[![Watch mcp-grant-proxy demo](assets/demo-poster.png)](assets/demo.mp4)
+Or install the two console scripts directly:
 
-*[Watch the 16-second mechanics-to-value demo (MP4)](assets/demo.mp4)*
+```bash
+pip install "git+https://github.com/MarkLernReBar/mcp-grant-proxy.git"
+mcp-grant-proxy             # one tenant, fixed at startup
+mcp-multi-tenant-proxy      # every tenant in a secrets directory, namespaced by prefix
+```
 
-## The problem
+## Architecture
 
-An MCP client is a process you do not fully control: it loads tools, it reads
-files, and it runs whatever a model decides to call. Give that process a bearer
-secret and every prompt-injected tool call, crash dump, and debug log line
-becomes a credential-exfiltration path. Give it nothing and it cannot work.
-
-A proxy inverts the trust relationship:
+The proxy sits between the untrusted agent process and the upstream MCP server so the agent's blast radius shrinks to the allow-listed tools for that tenant until call, wall-clock, or byte caps fire.
 
 ```mermaid
 flowchart LR
-    A["MCP client<br/>(agent)<br/>sees: tool catalog + results"]
-    P["grant proxy<br/>(holds the tenant secret)<br/>sees: secret, minted grants"]
-    S["upstream MCP server<br/>(verifies)<br/>sees: one grant"]
+    A["MCP client (agent)<br/>sees: allow-listed catalog and results"]
+    P["mcp-grant-proxy<br/>holds 0600 tenant secret<br/>mints single-use grants"]
+    S["Upstream MCP server<br/>verifies signature, window, tool<br/>consumes nonce last"]
 
     A <-->|"stdio JSON-RPC"| P
-    P -->|"HTTPS + single-use grant"| S
+    P -->|"HTTPS + Authorization + X-Mcp-Grant"| S
 ```
 
-The client's blast radius becomes *the tools this proxy exposes, for this
-tenant, until the caps are hit* — and every one of those limits is enforced
-before an upstream request is made.
-
-Three properties are worth calling out, because each one is a real failure mode
-in agent systems:
-
-* **Single use.** A captured grant cannot be replayed. Each request gets a new
-  nonce, and the verifier consumes it atomically.
-* **Tool bound.** A grant for `search` cannot be used to call `admin_delete`,
-  even though both are on the same connection.
-* **Short lived.** Ninety seconds by default, hard ceiling 300. A leaked grant
-  is a nuisance, not a session.
-
-One call, end to end:
+Every proxied call follows one strict verification order:
 
 ```mermaid
 sequenceDiagram
@@ -71,187 +113,69 @@ sequenceDiagram
     participant S as Upstream MCP server
 
     A->>P: tools/call "search"
-    Note over P: Rails first — allow-list, call cap,<br/>wall-clock cap, size cap.<br/>A refused call costs zero upstream bytes.
-    P->>P: mint grant — tenant, tool, run_id,<br/>fresh nonce, at most 300 s
-    P->>S: tools/call + Authorization: grant
-    S->>S: structure, then signature, then window,<br/>then tool binding, then contract digest,<br/>then privileges
-    S->>S: consume nonce last, atomically
+    Note over P: Local rails first: allow-list, call cap,<br/>wall-clock cap, and request-byte cap.<br/>Refused calls cost zero upstream bytes.
+    P->>P: mint grant (tenant, tool, run_id,<br/>fresh nonce, <= 300s lifetime)
+    P->>S: tools/call + Authorization + X-Mcp-Grant
+    S->>S: structure, canonical base64, tenant,<br/>bearer, HMAC-SHA256, window, tool,<br/>contract digest, privileges
+    S->>S: consume sha256(nonce) last, atomically
     S-->>P: result
-    P->>P: redacted capsule + metadata-only audit row
-    P-->>A: result, verbatim
-    Note over P,S: A captured grant presented twice to the verifier is refused as replayed_nonce. A corrupted-signature replay<br/>is refused as bad_signature, and the legitimate nonce is never burned.
+    P->>P: write 0600 redacted capsule + metadata audit row
+    P-->>A: result verbatim
+    Note over P,S: A replayed grant fails as replayed_nonce.<br/>A bad-signature replay fails as bad_signature without burning the live nonce.
 ```
 
----
+### Single-tenant and multi-tenant modes
 
-## Two proxy shapes, one set of rails
+| Property | `mcp-grant-proxy` | `mcp-multi-tenant-proxy` |
+| --- | --- | --- |
+| Scope | One tenant fixed at startup | Every `<tenant>.secret` file in `MCP_PROXY_SECRETS_DIR` |
+| Best fit | Agent dedicated to one customer | Operator agent working across accounts |
+| Client MCP entries | One entry per tenant | One entry total |
+| Agent selects tenant | No, no tenant parameter exists | Yes, via `<tenant>__<tool>` on every call |
+| Tool names | `search` | `acme__search`, `globex__search` |
 
-| | `mcp-grant-proxy` | `mcp-multi-tenant-proxy` |
-|---|---|---|
-| Serves | **one** tenant, fixed at startup | every tenant with a secret file |
-| Use when | the agent belongs to one tenant | the operator's own agents work across tenants |
-| Config | one MCP entry per tenant | one MCP entry, total |
-| Agent names the tenant? | no — it cannot | yes, in the tool name, on every call |
-| Tenant names look like | `search` | `acme__search`, `globex__search` |
+Use `mcp-grant-proxy` whenever an agent belongs to one tenant because that process has no path to another tenant's secret or catalog. Use `mcp-multi-tenant-proxy` when an operator agent spans accounts. The `<tenant>__` prefix is mandatory on every call, never inferred from chat history, and repeated in every tool description. Startup verification probes every tenant in parallel and reports failing tenants on stderr, in `initialize` instructions, and on refusal without silently dropping them.
 
-Prefer the single-tenant proxy whenever an agent genuinely belongs to one
-tenant: it is the stronger rail, because that agent is structurally incapable of
-reaching another tenant's data. There is no tenant parameter anywhere on its
-surface — not in a tool schema, not in an environment variable it can read.
+### Single-use HMAC-SHA256 grant format
 
-Reach for the multi-tenant proxy when the operator's own harnesses span
-tenants. The prefix is the contract, not a label: it decides whose account the
-call is billed to and whose records it is filed against, and the proxy never
-infers it from the conversation, the repository, or the previous call. A bare
-tool name is refused with the naming shape and the tenant roster; a prefix the
-proxy does not hold is refused the same way. Each tool's *description* also
-names the tenant, because an agent choosing between near-identical tools reads
-the description, not the prefix.
-
-The multi-tenant proxy verifies every tenant at startup — in parallel, retried,
-with a per-tenant failure recorded rather than fatal — so one broken tenant
-cannot silently present itself as a missing set of tools. It is still loud: the
-unavailable tenant is named on stderr, in the connect-time instructions, and in
-every refusal that mentions it.
-
----
-
-## The grant
-
-```
-<payload>.<signature>
-```
-
-`payload` is canonical JSON — sorted keys, compact separators, UTF-8 — encoded
-as URL-safe base64 with all `=` padding stripped. `signature` is the lowercase
-hex HMAC-SHA256 **of the encoded payload string**, keyed by the tenant secret.
+Every upstream request carries `X-Mcp-Grant` in `<payload>.<signature>` form. `payload` is canonical UTF-8 JSON (sorted keys, compact `,` and `:` separators) encoded as URL-safe base64 without `=` padding. `signature` is the lowercase hex HMAC-SHA256 of the encoded payload string, keyed by the tenant secret.
 
 ```json
 {
   "tenant": "acme",
-  "run_id": "run-6f2c…",
+  "run_id": "run-6f2c...",
   "tool": "search",
-  "contract_digest": "sha256:0f1e…",
+  "contract_digest": "sha256:0f1e...",
   "issued_at": 1767225600,
   "expires_at": 1767225720,
-  "nonce": "Yk3n…",
+  "nonce": "Yk3n...",
   "privileges": []
 }
 ```
 
-All eight fields are fixed. A payload with an extra or missing field is
-malformed rather than "accepted with defaults", because a field the verifier does
-not understand is a claim it cannot check.
+All eight fields are required and closed. `parse_grant` re-encodes parsed claims and demands byte-for-byte equality with `payload`, rejecting alternate padding or non-canonical key order before signature verification runs. `GrantVerifier.verify` checks structure, secret lookup, bearer, signature, time window, lifetime ceiling (`MAX_GRANT_LIFETIME_SECONDS = 300`), tool binding, contract digest, and privileges before calling `NonceStore.consume` with `sha256(nonce)` last. Read [docs/security-and-protocol.md](docs/security-and-protocol.md) for the full wire specification and nonce ordering proof.
 
-The secret is used for two things only: as the bearer credential, and as the
-HMAC key. It never appears in a grant — a grant is *signed with* it, not
-*derived from* it.
+### Redacted run capsules and context byte budgets
 
-Signing the **encoded** form rather than the raw JSON is deliberate. It makes
-"parse, then re-encode" equality a meaningful check, so alternate padding and
-non-canonical key order are rejected before the HMAC comparison ever runs. The
-bytes that were signed and the bytes that were verified are provably the same
-string.
+When `MCP_PROXY_CAPSULE_DIR` is set, the proxy writes one `run-capsule-v1` JSON file per call at `<capsule_dir>/capsules/<tenant>/<tool>/<YYYY-MM-DD>/call-<id>.json`.
 
-Full detail — including why nonce consumption happens last — is in
-[`docs/security-and-protocol.md`](docs/security-and-protocol.md).
+- **Mandatory redaction.** Serialization always passes through `redact_secrets`, which replaces secret-shaped keys (`authorization`, `api_key`, `client_secret`, `grant`) and credential values (`Bearer`, `sk-`, `AKIA`, `xoxb-`) with `[REDACTED]` while keeping non-secret counters such as `input_tokens` and `max_tokens`.
+- **Private, non-blocking sinks.** `JsonFileSink` creates `0600` files inside `0700` directories, and `CallbackSink(fn)` ships capsules to custom stores. A sink failure logs and returns `False` instead of failing the tool call.
+- **Per-page body cap.** `apply_page_text_budget` trims only body-text keys (`markdown`, `content`, `text`, `html`, `rawHtml`) and appends `…[content omitted for model budget, <N> chars]`. JSON remains valid and URLs, titles, and IDs stay intact.
+- **Per-turn cumulative cap.** `TurnBudget` tracks UTF-8 bytes across every tool result in one model turn. Overflowing results cut on a UTF-8 boundary with `…[turn tool-result budget reached]`, and an exhausted budget returns `{"notice":"tool_result_omitted_turn_budget_exhausted"}` rather than an empty string.
 
----
+### Client wiring and configuration
 
-## Run capsules
-
-A capsule answers the question an operator asks after something goes wrong:
-*what exactly did this call send and return?* It is written per proxied call
-when `MCP_PROXY_CAPSULE_DIR` is set:
-
-```
-<capsule_dir>/capsules/acme/search/2026-01-01/call-6f2c….json
-```
-
-It records the tool, tenant, arguments, outcome (`is_error`, `reason_code`,
-result bytes, duration), retrieval events, validation rejections with their
-per-candidate reasons, and usage counters.
-
-It does **not** record credentials. Redaction happens on the way out — there is
-no code path that serializes an unredacted document — and it scrubs both
-secret-shaped *keys* (`authorization`, `api_key`, `client_secret`, …) and
-credential-shaped *values* (`Bearer …`, `sk-…`, `AKIA…`, `xoxb-…`). Token
-*counts* (`input_tokens`, `max_tokens`) survive, because they are not
-credentials.
-
-Capsules are private: files are created `0600` inside `0700` directories.
-Storage is pluggable — `JsonFileSink` for local files, `CallbackSink(fn)` to
-ship them anywhere else. A failing sink is logged and reported as `False`,
-never raised into the request path: observation must not fail the call it
-observes.
-
----
-
-## Context byte budgets
-
-Two caps, because they fail differently.
-
-**Per page text** (`apply_page_text_budget`) keeps one oversized document from
-crowding out everything else in a result set. It truncates *page body text
-only* — `markdown`, `content`, `text`, `html`, `rawHtml` — structurally, with an
-explicit omission marker:
-
-```json
-{"url": "https://example.test/a", "status": 200,
- "markdown": "The page begins…[content omitted for model budget, 48213 chars]"}
-```
-
-The result stays valid JSON. URLs, titles, links, ids, and metadata are never
-touched: a truncated URL is worse than no URL, because it still looks citable.
-
-**Per turn** (`TurnBudget`) is cumulative across every tool result in one
-model turn, because the sum is what the model actually reads. When a result does
-not fit it is cut on a UTF-8 boundary and marked
-`…[turn tool-result budget reached]`. When the budget is gone entirely, later
-results become an explicit notice:
-
-```json
-{"notice": "tool_result_omitted_turn_budget_exhausted"}
-```
-
-An empty string would read to a model as "the tool found nothing" — a very
-different, and much more damaging, claim than "the budget ran out".
-
----
-
-## Quickstart
-
-You need Python 3.11+ and nothing else.
+Create an owner-only secret file first because the proxy rejects any group- or world-readable file at startup:
 
 ```bash
-git clone https://github.com/MarkLernReBar/mcp-grant-proxy.git
-cd mcp-grant-proxy
-
-# Optional: install the two console scripts plus dev tooling (pytest, mypy,
-# ruff). Without it, run the module with PYTHONPATH=src (every command below
-# shows that form), because the runtime has no dependencies at all.
-python3 -m pip install -e ".[dev]"
-
-# 1. An owner-only secret file. The proxy refuses anything group- or
-#    world-readable, so this is a hard requirement, not a suggestion.
 mkdir -p ~/.config/mcp-proxy/tenants && chmod 700 ~/.config/mcp-proxy/tenants
 printf '%s' "$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')" \
   > ~/.config/mcp-proxy/tenants/acme.secret
 chmod 600 ~/.config/mcp-proxy/tenants/acme.secret
-
-# 2. A real end-to-end demonstration: a local MCP server, a real stdio
-#    subprocess, a proxied call, a refused replay, and a redacted capsule.
-PYTHONPATH=src python3 examples/demo.py
-
-# 3. The test suite, plus the type and lint gates CI runs.
-PYTHONPATH=src python3 -m pytest -q
-ruff check src tests examples
-mypy src --ignore-missing-imports
 ```
 
-### Wiring it into a client
-
-Claude Code / Cursor / any stdio MCP client takes a command, args, and env:
+Single-tenant MCP client entry (Claude Code, Cursor, or any stdio MCP host):
 
 ```json
 {
@@ -262,7 +186,7 @@ Claude Code / Cursor / any stdio MCP client takes a command, args, and env:
       "env": {
         "MCP_PROXY_TENANT": "acme",
         "MCP_PROXY_UPSTREAM_ORIGIN": "https://mcp.example.com",
-        "MCP_PROXY_CONTRACT_DIGEST": "sha256:0f1e2d…",
+        "MCP_PROXY_CONTRACT_DIGEST": "sha256:0f1e2d...",
         "MCP_PROXY_TENANT_SECRET_FILE": "/Users/you/.config/mcp-proxy/tenants/acme.secret",
         "MCP_PROXY_LOG_FILE": "/Users/you/.config/mcp-proxy/audit.jsonl",
         "MCP_PROXY_CAPSULE_DIR": "/Users/you/.config/mcp-proxy/capsules"
@@ -272,11 +196,7 @@ Claude Code / Cursor / any stdio MCP client takes a command, args, and env:
 }
 ```
 
-Prefer `MCP_PROXY_TENANT_SECRET_FILE` over the inline `MCP_PROXY_TENANT_SECRET`:
-an inline secret sits in the client's config file, and anything that can read that
-file can read it. The file form is checked for owner-only permissions at startup.
-
-### Multi-tenant
+Multi-tenant MCP client entry (`<tenant>.secret` files in one `0700` directory, each `0600`):
 
 ```json
 {
@@ -287,127 +207,90 @@ file can read it. The file form is checked for owner-only permissions at startup
       "env": {
         "MCP_PROXY_SECRETS_DIR": "/Users/you/.config/mcp-proxy/tenants",
         "MCP_PROXY_UPSTREAM_ORIGIN": "https://mcp.example.com",
-        "MCP_PROXY_CONTRACT_DIGESTS": "acme=sha256:0f1e2d…,globex=sha256:9a8b7c…"
+        "MCP_PROXY_CONTRACT_DIGESTS": "acme=sha256:0f1e2d...,globex=sha256:9a8b7c..."
       }
     }
   }
 }
 ```
 
-The directory's filenames enumerate the tenants served: `acme.secret`,
-`globex.secret`. Each must be `0600`, or startup fails and names the file.
-
-### Configuration
-
-Everything comes from the environment. Nothing comes from `argv`, because
-process arguments are world-readable on many systems and a secret in `argv` is
-a secret leaked. Only `--help`, `--version`, and the `single`/`multi` selector
-are parsed.
+Configuration comes from environment variables only. No secret is accepted in `argv` because process arguments are readable by other local processes. Prefer `MCP_PROXY_TENANT_SECRET_FILE` over `MCP_PROXY_TENANT_SECRET` so credentials never sit inside client JSON files. Exit code `0` means clean shutdown, and exit code `2` means a configuration or startup failure (printing variable names, never values).
 
 | Variable | Default | Meaning |
-|---|---|---|
-| `MCP_PROXY_TENANT` | — | the one tenant this process serves (single-tenant) |
-| `MCP_PROXY_SECRETS_DIR` | — | directory of `<tenant>.secret` files (multi-tenant) |
-| `MCP_PROXY_CONTRACT_DIGESTS` | — | `acme=<digest>,globex=<digest>` (multi-tenant) |
-| `MCP_PROXY_UPSTREAM_ORIGIN` | — | https origin; `http` allowed only for localhost |
-| `MCP_PROXY_UPSTREAM_PATH` | `/mcp` | upstream endpoint path |
-| `MCP_PROXY_TENANT_SECRET` | — | inline secret (set exactly one of the two) |
-| `MCP_PROXY_TENANT_SECRET_FILE` | — | `0600` file holding the secret |
-| `MCP_PROXY_CONTRACT_DIGEST` | — | the tenant's contract digest, a public value |
-| `MCP_PROXY_ALLOWED_TOOLS` | `think,search,fetch,list_documents,read_document` | comma-separated allow-list |
-| `MCP_PROXY_MAX_CALLS` | `500` | per-session tool-call cap |
-| `MCP_PROXY_MAX_SESSION_SECONDS` | `7200` | per-session wall-clock cap |
-| `MCP_PROXY_MAX_REQUEST_BYTES` | `65536` | cap on the serialized `tools/call` |
-| `MCP_PROXY_GRANT_LIFETIME_SECONDS` | `120` | grant lifetime, ceiling `300` |
-| `MCP_PROXY_UPSTREAM_TIMEOUT_SECONDS` | `180` | per-request HTTP timeout |
-| `MCP_PROXY_LOG_FILE` | unset | JSONL audit log; metadata only |
-| `MCP_PROXY_CAPSULE_DIR` | unset | write one redacted capsule per call |
-| `MCP_PROXY_VERIFY_ATTEMPTS` | `2` | startup verification attempts per tenant |
+| --- | --- | --- |
+| `MCP_PROXY_TENANT` | required (single) | Tenant served by the single-tenant proxy |
+| `MCP_PROXY_SECRETS_DIR` | required (multi) | Directory of `0600` `<tenant>.secret` files |
+| `MCP_PROXY_CONTRACT_DIGESTS` | required (multi) | `acme=<digest>,globex=<digest>` mapping |
+| `MCP_PROXY_UPSTREAM_ORIGIN` | required | HTTPS origin (`http` allowed for localhost only) |
+| `MCP_PROXY_UPSTREAM_PATH` | `/mcp` | Upstream endpoint path |
+| `MCP_PROXY_TENANT_SECRET` | required (one of two) | Inline tenant secret |
+| `MCP_PROXY_TENANT_SECRET_FILE` | required (one of two) | `0600` file holding the tenant secret |
+| `MCP_PROXY_CONTRACT_DIGEST` | required (single) | Public contract digest for the tenant |
+| `MCP_PROXY_ALLOWED_TOOLS` | `think,search,fetch,list_documents,read_document` | Comma-separated tool allow-list |
+| `MCP_PROXY_MAX_CALLS` | `500` | Per-session tool-call cap |
+| `MCP_PROXY_MAX_SESSION_SECONDS` | `7200` | Per-session wall-clock cap |
+| `MCP_PROXY_MAX_REQUEST_BYTES` | `65536` | Serialized `tools/call` byte cap |
+| `MCP_PROXY_GRANT_LIFETIME_SECONDS` | `120` | Grant lifetime in seconds (hard ceiling `300`) |
+| `MCP_PROXY_UPSTREAM_TIMEOUT_SECONDS` | `180` | Per-request HTTP timeout in seconds |
+| `MCP_PROXY_LOG_FILE` | unset | Metadata-only JSONL audit log path |
+| `MCP_PROXY_CAPSULE_DIR` | unset | Directory for `0600` redacted run capsules |
+| `MCP_PROXY_VERIFY_ATTEMPTS` | `2` | Startup verification attempts per tenant |
 
-Exit codes: `0` clean shutdown, `2` configuration or startup failure. A startup
-failure prints variable *names* and the tenant, never a value, and serves
-nothing — a misconfigured proxy must never reach a model as a half-working
-catalog.
+### Security model and refusal codes
 
----
-
-## Security model
-
-**What the agent can never see**
-
-* The tenant secret. It is read once at startup into process memory, used only
-  for the `Authorization` header and the HMAC, and never logged, echoed in tool
-  output, or written to a capsule or audit row.
-* Any grant. One is minted per upstream request and discarded.
-* Another tenant, on the single-tenant proxy: there is no tenant parameter, no
-  tenant field in any schema, and no other tenant's secret in the process.
-* Anything outside the allow-list: rails run *before* the upstream request, so a
-  non-listed tool costs zero requests and leaks zero bytes.
-
-**What it does see** — the upstream catalog intersected with the allow-list,
-tool results verbatim (including typed `isError` results, so the upstream error
-taxonomy keeps its meaning), and typed proxy refusals:
+Local rails execute before any upstream request and return structured MCP `isError` payloads with stable codes:
 
 | Rail | `error_code` |
-|---|---|
+| --- | --- |
 | Tool not on the allow-list | `proxy_tool_not_allowed` |
-| Tool absent from the upstream catalog | `tool_not_enabled_for_tenant` |
+| Tool absent from upstream catalog | `tool_not_enabled_for_tenant` |
 | Call cap reached | `proxy_call_cap_exceeded` |
 | Wall-clock cap reached | `proxy_session_expired` |
-| Request too large | `proxy_request_too_large` |
+| Request exceeds byte limit | `proxy_request_too_large` |
 | Upstream unreachable or failing | `proxy_upstream_unavailable` |
-| Unnamespaced name (multi-tenant) | `proxy_tenant_not_named` |
-| Tenant failed startup (multi-tenant) | `proxy_tenant_unavailable` |
+| Unnamespaced tool in multi-tenant mode | `proxy_tenant_not_named` |
+| Tenant failed startup check in multi-tenant mode | `proxy_tenant_unavailable` |
 
-**The boundary this does not draw.** The proxy constrains *what the agent can
-reach through the proxy*. It does not sandbox the agent's host: a client running
-as your OS user can still read any file you can read. That is why the secret
-file form matters, why it should live outside any directory the agent can read,
-and why the file is rejected unless it is `0600`.
+Two boundaries are explicit by design. First, the proxy limits what the agent reaches through MCP but does not sandbox the host OS, so store secret files outside directories readable by the agent. Second, the proxy never retries upstream calls because hidden proxy retries mask credential revocations and duplicate side effects. Full threat model and disclosure policy live in [docs/security-and-protocol.md](docs/security-and-protocol.md) and [SECURITY.md](SECURITY.md).
 
-**Not retried, by design.** The proxy never retries an upstream call. A
-transport error may be retried once *by the caller* with identical inputs; a
-retry inside the proxy would hide a credential rotation or a revocation behind
-silent duplication.
+### Layout
 
-The full protocol and threat model — including the nonce ordering rule and the
-redaction rules — is in
-[`docs/security-and-protocol.md`](docs/security-and-protocol.md). Disclosure
-scope and the enforcement invariants are summarized in
-[`SECURITY.md`](SECURITY.md).
-
----
-
-## Layout
-
-```
+```text
 src/mcp_grant_proxy/
-  py.typed      PEP 561 marker: downstream mypy checks this package, not skips it
-  grants.py     mint, parse, verify single-use HMAC grants (no I/O, injected clock)
-  proxy.py      stdio MCP proxies, rails, JSONL audit log
-  capsules.py   redacted run capsules, file + callback sinks
-  budgets.py    per-page and per-turn byte budgets
-  cli.py        the two console entry points
+  py.typed      PEP 561 typed marker
+  grants.py     mint, parse, and verify single-use HMAC-SHA256 grants (no I/O, injected clock)
+  proxy.py      single- and multi-tenant stdio MCP proxies, rails, JSONL audit log
+  capsules.py   redacted 0600 run capsules, file and callback sinks
+  budgets.py    per-page text and per-turn UTF-8 byte budgets
+  cli.py        mcp-grant-proxy and mcp-multi-tenant-proxy entry points
 examples/
-  demo.py           end-to-end proof: real HTTP server, real stdio subprocess
-  mock_mcp_server.py a local MCP server that verifies grants
-tests/          127 tests: format parity, replay, 0600 enforcement, routing,
-                redaction, budgets, and a real HTTP + stdio integration test
-.github/workflows/ci.yml   ruff + mypy + pytest + demo + wheel, Python 3.11–3.14
+  demo.py           end-to-end proof (local HTTP server + real stdio subprocess)
+  mock_mcp_server.py local MCP server verifying bearer + grants
+tests/          127 tests covering grants, replay, 0600 checks, routing, redaction, and budgets
+.github/workflows/ci.yml   ruff, mypy, pytest, demo, and wheel build on Python 3.11-3.14
 CHANGELOG.md    release history
 SECURITY.md     threat model, nonce ordering invariant, 0600 rule, redaction scope
 ```
 
-```bash
-ruff check src tests examples
-mypy src --ignore-missing-imports
-PYTHONPATH=src python3 -m pytest -v
-PYTHONPATH=src python3 examples/demo.py
-```
+Verify wheel packaging with `python3 -m pip wheel . --no-deps`, which bundles `py.typed` and both console scripts.
 
-Packaging is checked too: `python3 -m pip wheel . --no-deps` builds a wheel that
-carries the `py.typed` marker, and installing it gives working
-`mcp-grant-proxy` and `mcp-multi-tenant-proxy` console scripts.
+<!-- PORTFOLIO_STACK_START -->
+## Part of the Proof-Carrying Agents stack
+
+This repository belongs to **Layer 2. Zero-secret security, streams, and verified actions** in Mark Lerner's open-source [Proof-Carrying Agents portfolio](https://github.com/MarkLernReBar). Every repository replaces prompt guesswork with a mechanical check you can verify offline.
+
+| Repository | Mechanical guarantee |
+| --- | --- |
+| **mcp-grant-proxy** (this repo) | Zero-secret multi-tenant stdio MCP proxy with single-use HMAC grants |
+| [tool-refusal-boundary](https://github.com/MarkLernReBar/tool-refusal-boundary) | Zero-echo structural tool validation refusals and Unicode 15.1 secret admission |
+| [agui-replay-ledger](https://github.com/MarkLernReBar/agui-replay-ledger) | HMAC-signed resume cursors and hash-chained SQLite AG-UI stream ledger |
+| [django-tenant-outbox](https://github.com/MarkLernReBar/django-tenant-outbox) | Multi-tenant Django outbox with pre-effect authority and two-phase idempotency |
+| [verified-agent-actions](https://github.com/MarkLernReBar/verified-agent-actions) | SHA-256 pinned approved copy and closed-loop destination readback verification |
+| [slack-agent-surface](https://github.com/MarkLernReBar/slack-agent-surface) | Zero-dep TypeScript Slack Block Kit validator, double-tap firewall, and session streaming |
+| [scene-cue-video](https://github.com/MarkLernReBar/scene-cue-video) | Contract-bound narrated video scene prop resolver and TTS cue alignment |
+
+Explore all 6 layers and the complete architecture map on the [MarkLernReBar profile](https://github.com/MarkLernReBar).
+<!-- PORTFOLIO_STACK_END -->
 
 ## License
 
